@@ -126,7 +126,11 @@ async function createInteraction(data) {
     }
   });
 
-  const interaction = toInteraction(interactionResult.rows[0]);
+  const interaction = {
+    ...toInteraction(interactionResult.rows[0]),
+    // 写入走的是表，客户名来自视图列，这里直接复用刚查到的客户
+    customerName: customerResult.rows[0].name
+  };
 
   if (followUpStatus) {
     await markCustomerFollowed(customerId, followUpStatus);
@@ -260,7 +264,10 @@ async function updateInteraction(data) {
     }
   });
 
-  const interaction = toInteraction(rows[0]);
+  const interaction = {
+    ...toInteraction(rows[0]),
+    customerName: existing.customer_name
+  };
 
   if (followUpStatus) {
     await markCustomerFollowed(interaction.customerId, followUpStatus);

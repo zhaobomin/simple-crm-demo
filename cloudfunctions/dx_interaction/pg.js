@@ -69,7 +69,8 @@ async function request(method, table, { query, body, prefer } = {}) {
     throw new PgError(
       (info && (info.message || info.error_description || info.error)) ||
         `数据库请求失败（HTTP ${response.status}）`,
-      info && info.code,
+      // 网关把 PostgreSQL 的 SQLSTATE 包成 DATABASE_23505，这里还原成 5 位码供调用方判断
+      info && typeof info.code === 'string' ? (info.code.match(/\d{5}/) || [])[0] : undefined,
       response.status
     );
   }
