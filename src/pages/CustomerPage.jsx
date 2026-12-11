@@ -419,7 +419,7 @@ const CustomerPage = () => {
           <AlertDialogHeader>
             <AlertDialogTitle>确认删除客户？</AlertDialogTitle>
             <AlertDialogDescription>
-              将删除客户「{pendingDelete?.name}」，该客户的互动记录不会被自动清理。此操作无法撤销。
+              将删除客户「{pendingDelete?.name}」及其全部互动记录。此操作无法撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

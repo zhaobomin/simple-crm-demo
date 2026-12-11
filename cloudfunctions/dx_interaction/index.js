@@ -1,18 +1,15 @@
-const cloudbase = require('@cloudbase/node-sdk');
+const { request } = require('./pg');
 
-// 初始化云开发
-const app = cloudbase.init({
-  env: cloudbase.SYMBOL_CURRENT_ENV
-});
-
-const db = app.database();
-const interactionCollection = db.collection('dx_interactions');
-const customerCollection = db.collection('dx_customers');
+const CUSTOMERS = 'dx_customers';
+const INTERACTIONS = 'dx_interactions';
+const INTERACTION_VIEW = 'dx_v_interactions';
+const INTERACTION_COLUMNS =
+  'id,customer_id,customer_name,type,content,follow_up_status,next_follow_up,created_at,updated_at';
 
 // 跟进状态枚举
 const FOLLOW_UP_STATUS = {
   INITIAL_CONTACT: '初步接触',
-  REQUIREMENT_CONFIRMATION: '需求确认', 
+  REQUIREMENT_CONFIRMATION: '需求确认',
   SOLUTION_DESIGN: '方案制定',
   CONTRACT_NEGOTIATION: '合同谈判',
   DEAL_CLOSED: '成交',
@@ -22,10 +19,25 @@ const FOLLOW_UP_STATUS = {
 // 互动类型枚举
 const INTERACTION_TYPES = {
   PHONE: '电话',
-  EMAIL: '邮件', 
+  EMAIL: '邮件',
   MEETING: '会议',
   OTHER: '其他'
 };
+
+// 互动记录里客户名来自视图的 join，不再是写入时冗余存的一份
+const toInteraction = (row) => ({
+  _id: String(row.id),
+  customerId: String(row.customer_id),
+  customerName: row.customer_name,
+  type: row.type,
+  content: row.content,
+  followUpStatus: row.follow_up_status,
+  nextFollowUp: row.next_follow_up,
+  createTime: row.created_at,
+  updateTime: row.updated_at
+});
+
+const toTimestamp = (value) => (value ? new Date(value).toISOString() : null);
 
 /**
  * 互动记录管理云函数
@@ -79,7 +91,6 @@ async function createInteraction(data) {
     };
   }
 
-  // 验证互动类型
   if (!Object.values(INTERACTION_TYPES).includes(type)) {
     return {
       success: false,
@@ -87,7 +98,6 @@ async function createInteraction(data) {
     };
   }
 
-  // 验证跟进状态
   if (followUpStatus && !Object.values(FOLLOW_UP_STATUS).includes(followUpStatus)) {
     return {
       success: false,
@@ -95,87 +105,69 @@ async function createInteraction(data) {
     };
   }
 
-  // 获取客户信息
-  const customerResult = await customerCollection.doc(customerId).get();
-  if (customerResult.data.length === 0) {
+  const customerResult = await request('GET', CUSTOMERS, {
+    query: { select: 'id,name', id: `eq.${customerId}`, limit: 1 }
+  });
+  if (customerResult.rows.length === 0) {
     return {
       success: false,
       error: '客户不存在'
     };
   }
 
-  const customer = customerResult.data[0];
+  const interactionResult = await request('POST', INTERACTIONS, {
+    prefer: 'return=representation',
+    body: {
+      customer_id: customerId,
+      type,
+      content,
+      follow_up_status: followUpStatus || FOLLOW_UP_STATUS.INITIAL_CONTACT,
+      next_follow_up: toTimestamp(nextFollowUp)
+    }
+  });
 
-  const interactionData = {
-    customerId,
-    customerName: customer.name,
-    type,
-    content,
-    followUpStatus: followUpStatus || FOLLOW_UP_STATUS.INITIAL_CONTACT,
-    nextFollowUp: nextFollowUp ? new Date(nextFollowUp) : null,
-    createTime: new Date(),
-    updateTime: new Date()
-  };
+  const interaction = toInteraction(interactionResult.rows[0]);
 
-  const result = await interactionCollection.add(interactionData);
-
-  // 如果有跟进状态，同时更新客户的最新状态
   if (followUpStatus) {
-    await customerCollection.doc(customerId).update({
-      lastFollowUpStatus: followUpStatus,
-      lastInteractionTime: new Date(),
-      updateTime: new Date()
-    });
+    await markCustomerFollowed(customerId, followUpStatus);
   }
 
-  return {
-    success: true,
-    data: {
-      _id: result.id,
-      ...interactionData
-    }
-  };
+  return { success: true, data: interaction };
 }
 
 /**
  * 获取互动记录列表
  */
 async function listInteractions(data = {}) {
-  const { page = 1, limit = 10, customerId, type, followUpStatus } = data;
-  const skip = (page - 1) * limit;
+  const page = Number(data.page) || 1;
+  const limit = Number(data.limit) || 10;
 
-  let query = interactionCollection;
+  const query = {
+    select: INTERACTION_COLUMNS,
+    order: 'created_at.desc,id.desc',
+    limit,
+    offset: (page - 1) * limit
+  };
 
-  // 按客户筛选
-  if (customerId) {
-    query = query.where({ customerId });
+  if (data.customerId) {
+    query.customer_id = `eq.${data.customerId}`;
+  }
+  if (data.type) {
+    query.type = `eq.${data.type}`;
+  }
+  if (data.followUpStatus) {
+    query.follow_up_status = `eq.${data.followUpStatus}`;
   }
 
-  // 按类型筛选
-  if (type) {
-    query = query.where({ type });
-  }
-
-  // 按跟进状态筛选
-  if (followUpStatus) {
-    query = query.where({ followUpStatus });
-  }
-
-  // 获取总数
-  const countResult = await query.count();
-  const total = countResult.total;
-
-  // 获取分页数据
-  const result = await query
-    .orderBy('createTime', 'desc')
-    .skip(skip)
-    .limit(limit)
-    .get();
+  const { rows, total = 0 } = await request('GET', INTERACTION_VIEW, {
+    query,
+    prefer: 'count=exact'
+  });
 
   return {
     success: true,
     data: {
-      list: result.data,
+      list: rows.map(toInteraction),
       total,
       page,
       limit,
@@ -197,19 +189,18 @@ async function getInteraction(data) {
     };
   }
 
-  const result = await interactionCollection.doc(id).get();
+  const { rows } = await request('GET', INTERACTION_VIEW, {
+    query: { select: INTERACTION_COLUMNS, id: `eq.${id}`, limit: 1 }
+  });
 
-  if (result.data.length === 0) {
+  if (rows.length === 0) {
     return {
       success: false,
       error: '互动记录不存在'
     };
   }
 
-  return {
-    success: true,
-    data: result.data[0]
-  };
+  return { success: true, data: toInteraction(rows[0]) };
 }
 
 /**
@@ -232,7 +223,6 @@ async function updateInteraction(data) {
     };
   }
 
-  // 验证互动类型
   if (!Object.values(INTERACTION_TYPES).includes(type)) {
     return {
       success: false,
@@ -240,7 +230,6 @@ async function updateInteraction(data) {
     };
   }
 
-  // 验证跟进状态
   if (followUpStatus && !Object.values(FOLLOW_UP_STATUS).includes(followUpStatus)) {
     return {
       success: false,
@@ -248,42 +237,36 @@ async function updateInteraction(data) {
     };
   }
 
-  // 检查记录是否存在
-  const existingResult = await interactionCollection.doc(id).get();
-  if (existingResult.data.length === 0) {
+  const existingResult = await request('GET', INTERACTION_VIEW, {
+    query: { select: INTERACTION_COLUMNS, id: `eq.${id}`, limit: 1 }
+  });
+  if (existingResult.rows.length === 0) {
     return {
       success: false,
       error: '互动记录不存在'
     };
   }
+  const existing = existingResult.rows[0];
 
-  const updateData = {
-    type,
-    content,
-    followUpStatus: followUpStatus || existingResult.data[0].followUpStatus,
-    nextFollowUp: nextFollowUp ? new Date(nextFollowUp) : null,
-    updateTime: new Date()
-  };
+  const { rows } = await request('PATCH', INTERACTIONS, {
+    query: { id: `eq.${id}` },
+    prefer: 'return=representation',
+    body: {
+      type,
+      content,
+      follow_up_status: followUpStatus || existing.follow_up_status,
+      next_follow_up: toTimestamp(nextFollowUp),
+      updated_at: new Date().toISOString()
+    }
+  });
 
-  await interactionCollection.doc(id).update(updateData);
+  const interaction = toInteraction(rows[0]);
 
-  // 如果更新了跟进状态，同时更新客户的最新状态
   if (followUpStatus) {
-    const interaction = existingResult.data[0];
-    await customerCollection.doc(interaction.customerId).update({
-      lastFollowUpStatus: followUpStatus,
-      lastInteractionTime: new Date(),
-      updateTime: new Date()
-    });
+    await markCustomerFollowed(interaction.customerId, followUpStatus);
   }
 
-  return {
-    success: true,
-    data: {
-      _id: id,
-      ...updateData
-    }
-  };
+  return { success: true, data: interaction };
 }
 
 /**
@@ -299,16 +282,17 @@ async function deleteInteraction(data) {
     };
   }
 
-  // 检查记录是否存在
-  const existingResult = await interactionCollection.doc(id).get();
-  if (existingResult.data.length === 0) {
+  const { rows } = await request('DELETE', INTERACTIONS, {
+    query: { id: `eq.${id}` },
+    prefer: 'return=representation'
+  });
+
+  if (rows.length === 0) {
     return {
       success: false,
       error: '互动记录不存在'
     };
   }
-
-  await interactionCollection.doc(id).remove();
 
   return {
     success: true,
@@ -329,7 +313,6 @@ async function updateCustomerStatus(data) {
     };
   }
 
-  // 验证跟进状态
   if (!Object.values(FOLLOW_UP_STATUS).includes(followUpStatus)) {
     return {
       success: false,
@@ -337,19 +320,16 @@ async function updateCustomerStatus(data) {
     };
   }
 
-  // 检查客户是否存在
-  const customerResult = await customerCollection.doc(customerId).get();
-  if (customerResult.data.length === 0) {
+  const updated = await markCustomerFollowed(customerId, followUpStatus, {
+    touchInteractionTime: false
+  });
+
+  if (!updated) {
     return {
       success: false,
       error: '客户不存在'
     };
   }
-
-  await customerCollection.doc(customerId).update({
-    lastFollowUpStatus: followUpStatus,
-    updateTime: new Date()
-  });
 
   return {
     success: true,
@@ -361,7 +341,9 @@ async function updateCustomerStatus(data) {
  * 获取指定客户的互动记录
  */
 async function getCustomerInteractions(data) {
-  const { customerId, page = 1, limit = 20 } = data;
+  const { customerId } = data;
+  const page = Number(data.page) || 1;
+  const limit = Number(data.limit) || 20;
 
   if (!customerId) {
     return {
@@ -370,28 +352,43 @@ async function getCustomerInteractions(data) {
     };
   }
 
-  const skip = (page - 1) * limit;
-
-  // 获取总数
-  const countResult = await interactionCollection.where({ customerId }).count();
-  const total = countResult.total;
-
-  // 获取分页数据
-  const result = await interactionCollection
-    .where({ customerId })
-    .orderBy('createTime', 'desc')
-    .skip(skip)
-    .limit(limit)
-    .get();
+  const { rows, total = 0 } = await request('GET', INTERACTION_VIEW, {
+    query: {
+      select: INTERACTION_COLUMNS,
+      customer_id: `eq.${customerId}`,
+      order: 'created_at.desc,id.desc',
+      limit,
+      offset: (page - 1) * limit
+    },
+    prefer: 'count=exact'
+  });
 
   return {
     success: true,
     data: {
-      list: result.data,
+      list: rows.map(toInteraction),
       total,
       page,
       limit,
       totalPages: Math.ceil(total / limit)
     }
   };
+}
+
+async function markCustomerFollowed(customerId, followUpStatus, { touchInteractionTime = true } = {}) {
+  const body = {
+    last_follow_up_status: followUpStatus,
+    updated_at: new Date().toISOString()
+  };
+  if (touchInteractionTime) {
+    body.last_interaction_time = new Date().toISOString();
+  }
+
+  const { rows } = await request('PATCH', CUSTOMERS, {
+    query: { id: `eq.${customerId}` },
+    prefer: 'return=representation',
+    body
+  });
+
+  return rows.length > 0;
 }

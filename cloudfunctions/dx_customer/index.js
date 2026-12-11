@@ -1,12 +1,24 @@
-const cloudbase = require('@cloudbase/node-sdk');
+const { request, sanitizeKeyword, PgError } = require('./pg');
 
-// 初始化云开发
-const app = cloudbase.init({
-  env: cloudbase.SYMBOL_CURRENT_ENV
+const TABLE = 'dx_customers';
+const COLUMNS =
+  'id,name,phone,email,company,position,address,notes,last_follow_up_status,last_interaction_time,created_at,updated_at';
+
+// 数据库用 snake_case + BIGINT，对外仍是前端已经在用的 camelCase + 字符串 _id
+const toCustomer = (row) => ({
+  _id: String(row.id),
+  name: row.name,
+  phone: row.phone,
+  email: row.email,
+  company: row.company,
+  position: row.position,
+  address: row.address,
+  notes: row.notes,
+  lastFollowUpStatus: row.last_follow_up_status,
+  lastInteractionTime: row.last_interaction_time,
+  createTime: row.created_at,
+  updateTime: row.updated_at
 });
-
-const db = app.database();
-const collection = db.collection('dx_customers');
 
 /**
  * 客户管理云函数
@@ -48,7 +60,6 @@ exports.main = async (event, context) => {
 async function createCustomer(data) {
   const { name, phone, email, company, position, address, notes } = data;
 
-  // 数据验证
   if (!name || !phone) {
     return {
       success: false,
@@ -56,76 +67,58 @@ async function createCustomer(data) {
     };
   }
 
-  // 检查手机号是否已存在
-  const existingCustomer = await collection.where({
-    phone: phone
-  }).get();
+  try {
+    const { rows } = await request('POST', TABLE, {
+      prefer: 'return=representation',
+      body: {
+        name,
+        phone,
+        email: email || '',
+        company: company || '',
+        position: position || '',
+        address: address || '',
+        notes: notes || ''
+      }
+    });
 
-  if (existingCustomer.data.length > 0) {
-    return {
-      success: false,
-      error: '该手机号已存在'
-    };
-  }
-
-  const customerData = {
-    name,
-    phone,
-    email: email || '',
-    company: company || '',
-    position: position || '',
-    address: address || '',
-    notes: notes || '',
-    createTime: new Date(),
-    updateTime: new Date()
-  };
-
-  const result = await collection.add(customerData);
-
-  return {
-    success: true,
-    data: {
-      _id: result.id,
-      ...customerData
+    return { success: true, data: toCustomer(rows[0]) };
+  } catch (error) {
+    // 手机号唯一索引直接拦下重复，比先查后插少一次请求，也没有并发窗口
+    if (error instanceof PgError && error.code === '23505') {
+      return { success: false, error: '该手机号已存在' };
     }
-  };
+    throw error;
+  }
 }
 
 /**
  * 获取客户列表
  */
 async function listCustomers(data = {}) {
-  const { page = 1, limit = 10, keyword = '' } = data;
-  const skip = (page - 1) * limit;
+  const page = Number(data.page) || 1;
+  const limit = Number(data.limit) || 10;
 
-  let query = collection;
+  const query = {
+    select: COLUMNS,
+    order: 'created_at.desc,id.desc',
+    limit,
+    offset: (page - 1) * limit
+  };
 
-  // 关键词搜索
+  const keyword = sanitizeKeyword(data.keyword);
   if (keyword) {
-    query = query.where({
-      $or: [
-        { name: { $regex: keyword, $options: 'i' } },
-        { phone: { $regex: keyword, $options: 'i' } },
-        { company: { $regex: keyword, $options: 'i' } }
-      ]
-    });
+    query.or = `(name.ilike.*${keyword}*,phone.ilike.*${keyword}*,company.ilike.*${keyword}*)`;
   }
 
-  // 获取总数
-  const countResult = await query.count();
-  const total = countResult.total;
-
-  // 获取分页数据
-  const result = await query
-    .orderBy('createTime', 'desc')
-    .skip(skip)
-    .limit(limit)
-    .get();
+  const { rows, total = 0 } = await request('GET', TABLE, {
+    query,
+    prefer: 'count=exact'
+  });
 
   return {
     success: true,
     data: {
-      list: result.data,
+      list: rows.map(toCustomer),
       total,
       page,
       limit,
@@ -147,19 +140,18 @@ async function getCustomer(data) {
     };
   }
 
-  const result = await collection.doc(id).get();
+  const { rows } = await request('GET', TABLE, {
+    query: { select: COLUMNS, id: `eq.${id}`, limit: 1 }
+  });
 
-  if (result.data.length === 0) {
+  if (rows.length === 0) {
     return {
       success: false,
       error: '客户不存在'
     };
   }
 
-  return {
-    success: true,
-    data: result.data[0]
-  };
+  return { success: true, data: toCustomer(rows[0]) };
 }
 
 /**
@@ -182,48 +174,33 @@ async function updateCustomer(data) {
     };
   }
 
-  // 检查客户是否存在
-  const existingResult = await collection.doc(id).get();
-  if (existingResult.data.length === 0) {
-    return {
-      success: false,
-      error: '客户不存在'
-    };
-  }
+  try {
+    const { rows } = await request('PATCH', TABLE, {
+      query: { id: `eq.${id}` },
+      prefer: 'return=representation',
+      body: {
+        name,
+        phone,
+        email: email || '',
+        company: company || '',
+        position: position || '',
+        address: address || '',
+        notes: notes || '',
+        updated_at: new Date().toISOString()
+      }
+    });
 
-  // 检查手机号是否被其他客户使用
-  const phoneCheckResult = await collection.where({
-    phone: phone,
-    _id: { $ne: id }
-  }).get();
-
-  if (phoneCheckResult.data.length > 0) {
-    return {
-      success: false,
-      error: '该手机号已被其他客户使用'
-    };
-  }
-
-  const updateData = {
-    name,
-    phone,
-    email: email || '',
-    company: company || '',
-    position: position || '',
-    address: address || '',
-    notes: notes || '',
-    updateTime: new Date()
-  };
-
-  await collection.doc(id).update(updateData);
-
-  return {
-    success: true,
-    data: {
-      _id: id,
-      ...updateData
+    if (rows.length === 0) {
+      return { success: false, error: '客户不存在' };
     }
-  };
+
+    return { success: true, data: toCustomer(rows[0]) };
+  } catch (error) {
+    if (error instanceof PgError && error.code === '23505') {
+      return { success: false, error: '该手机号已被其他客户使用' };
+    }
+    throw error;
+  }
 }
 
 /**
@@ -239,16 +216,18 @@ async function deleteCustomer(data) {
     };
   }
 
-  // 检查客户是否存在
-  const existingResult = await collection.doc(id).get();
-  if (existingResult.data.length === 0) {
+  // 外键 ON DELETE CASCADE 会一并清掉该客户的互动记录
+  const { rows } = await request('DELETE', TABLE, {
+    query: { id: `eq.${id}` },
+    prefer: 'return=representation'
+  });
+
+  if (rows.length === 0) {
     return {
       success: false,
       error: '客户不存在'
     };
   }
-
-  await collection.doc(id).remove();
 
   return {
     success: true,
