@@ -4,7 +4,7 @@ import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
 
 export default [
-  { ignores: ['dist'] },
+  { ignores: ['dist', '.backup-pre-redesign'] },
   {
     files: ['**/*.{js,jsx}'],
     languageOptions: {
@@ -28,6 +28,18 @@ export default [
         'warn',
         { allowConstantExport: true },
       ],
+    },
+  },
+  {
+    // 云函数跑在 Node 上，是 CommonJS，没有浏览器全局变量
+    files: ['cloudfunctions/**/*.js'],
+    languageOptions: {
+      globals: globals.node,
+      parserOptions: { sourceType: 'script' },
+    },
+    rules: {
+      // event / context 是云函数固定的入参签名，未用到不算问题
+      'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]', args: 'none' }],
     },
   },
 ]

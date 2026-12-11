@@ -159,7 +159,7 @@ cloudbase.app.callFunction({
    cp .env.example .env
    ```
 
-   填入 `VITE_CLOUDBASE_ENV_ID=你的环境ID`。`.env` 已被 `.gitignore` 忽略，不会被提交。
+   填入 `VITE_CLOUDBASE_ENV_ID=你的环境ID`。`.env` 已被 `.gitignore` 忽略，不会被提交。环境 ID 本身不是密钥——构建后它会出现在前端产物里，人人都能看到；真正的密钥只有第 4 步那把服务端 API Key。
 
 3. 建表：执行 `cloudbase/migrations/` 下的 SQL（CloudBase CLI `tcb db pg migration` 或 MCP 的 `applyMigration`）。这一步产出 `dx_customers`、`dx_interactions` 两张表和六个 `dx_v_*` 视图。
 
@@ -218,9 +218,7 @@ npm run lint      # ESLint
 └── cloudfunctions/
     ├── dx_customer/         # index.js + pg.js（PostgreSQL 网关客户端）
     ├── dx_interaction/      # index.js + pg.js
-    ├── dx_analytics/        # index.js + pg.js
-    ├── createCollection/    # 模板遗留：建集合辅助函数，本项目未调用
-    └── getEnvInfo/          # 模板遗留：读取环境信息，本项目未调用
+    └── dx_analytics/        # index.js + pg.js
 ```
 
 三个函数里的 `pg.js` 是同一份文件：云函数按目录独立打包，没有共享模块机制，所以宁可留三份相同的代码，也不引入构建步骤。改数据访问逻辑时记得三处一起改。
@@ -230,9 +228,7 @@ npm run lint      # ESLint
 - [ ] 迁移到 PostgreSQL 后，原来的文档型集合 `dx_customers` / `dx_interactions` 仍保留在环境里作为回滚依据，确认 PG 路径稳定后可删除
 - [ ] 统计为每次实时聚合全表，客户量上万后应改为定时预计算
 - [ ] 无按用户的数据隔离与角色权限
-- [ ] `@cloudbase/js-sdk` 依赖写的是 `latest`，构建不可复现，建议锁版本
 - [ ] 首屏 JS 约 1.58 MB（gzip 约 444 KB），其中约一半是 `@cloudbase/js-sdk`
-- [ ] `vite.config.js` 里残留模板环境的 `/__auth` 代理，可以直接删除
 - [ ] 功能增强：批量导入导出、客户标签、销售漏斗、跟进提醒通知
 
 ## AI 开发提示词记录

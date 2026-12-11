@@ -59,7 +59,7 @@ async function request(method, table, { query, body, prefer } = {}) {
   if (text) {
     try {
       payload = JSON.parse(text);
-    } catch (error) {
+    } catch {
       throw new PgError(`数据库返回了无法解析的内容：${text.slice(0, 200)}`, 'PARSE_ERROR', response.status);
     }
   }

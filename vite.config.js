@@ -17,12 +17,6 @@ export default defineConfig({
   // Vite 会自动加载 .env 文件中以 VITE_ 开头的环境变量
   server: {
     host: '0.0.0.0',  // 使用IP地址代替localhost
-    proxy: {
-      '/__auth': {
-        target: 'https://tcb-advanced-a656fc-1257967285.tcloudbaseapp.com/',
-        changeOrigin: true,
-      }
-    },
     allowedHosts: true
   }
 })
