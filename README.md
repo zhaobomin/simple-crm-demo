@@ -173,6 +173,16 @@ cloudbase.app.callFunction({
 
 云函数位于 `cloudfunctions/`，逐个部署 `dx_customer`、`dx_interaction`、`dx_analytics`（`cloudbaserc.json` 已声明这三个函数，运行时 Nodejs18.15、内存 256MB、超时 60s）。可以用云开发控制台上传，也可以用 CloudBase CLI / AI ToolKit 一键部署。
 
+**注意：`tcb fn deploy` 会把 `cloudbaserc.json` 里的 `envVariables` 一起生效**，而那个字段在仓库里是空的 `{}`（密钥不入库）。直接跑一次部署就会清掉函数上的 `CB_PG_API_KEY`，三个函数随即连不上数据库。另外 `cloudbaserc.json` 的 `envId` 写的是 `{{env.CLOUDBASE_ENV_ID}}`，用 CLI 部署前要先把这个环境变量导出。只改代码时，用只更新代码的通道，不碰配置：
+
+```bash
+# 每个函数分别执行；无外部依赖，zip 里只需要这三个文件
+cd cloudfunctions/dx_customer && zip -X -q /tmp/dx_customer.zip index.js pg.js package.json
+tcb api scf UpdateFunctionCode -r ap-shanghai --body "{\"FunctionName\":\"dx_customer\",\"Namespace\":\"你的环境ID\",\"ZipFile\":\"$(base64 -i /tmp/dx_customer.zip)\"}"
+```
+
+如果确实需要改运行时/超时/内存而跑了完整部署，部署完再去控制台「云函数 → 环境配置」把 `CB_PG_API_KEY` 填回去，然后调用一次函数确认能取到数据。
+
 前端构建后上传静态托管：
 
 ```bash
