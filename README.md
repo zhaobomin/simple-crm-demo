@@ -8,7 +8,7 @@
 
 ## 系统架构
 
-一句话概括：**前端只调用云函数，云函数替前端读写数据库**。浏览器拿不到数据库权限，业务规则（必填校验、手机号查重、状态同步）都写在服务端，改前端绕不过去。
+一句话概括：**前端只调用云函数，云函数替前端读写数据库**。浏览器拿不到数据库权限，必填校验、状态同步这些业务规则写在服务端，改前端绕不过去；手机号唯一、互动必须归属某个客户这类约束则交给数据库的索引和外键兜底。
 
 ```
 ① 静态托管（CloudBase 静态网站服务）
@@ -29,11 +29,13 @@
                 dx_interaction   互动记录的增删改查 + 回写客户跟进状态
                 dx_analytics     统计聚合（增长趋势 / 行业 / 互动类型 / 跟进状态）
         │
-        │  @cloudbase/node-sdk 以服务端身份读写数据库
+        │  HTTP 请求：Authorization: Bearer <服务端 API Key>
+        │  https://<环境ID>.api.tcloudbasegateway.com/v1/rdb/rest/<表或视图>
         ▼
-④ 数据（文档型数据库集合）
-     dx_customers      客户主数据
-     dx_interactions   互动记录，用 customerId 关联客户
+④ 数据（PostgreSQL）
+     dx_customers      客户主数据，手机号带唯一索引
+     dx_interactions   互动记录，customer_id 外键 ON DELETE CASCADE
+     dx_v_*            视图：互动带客户名 + 四张图表的聚合口径
 ```
 
 ### 一次操作在三层之间怎么流动
@@ -42,7 +44,7 @@
 
 1. 前端 `CustomerForm` 用 zod 校验（姓名必填、手机号需符合 `1[3-9]xxxxxxxxx`），不通过就地报错，不发请求。
 2. 校验通过后调用云函数 `dx_customer`，`action: 'create'`。
-3. 云函数再次校验必填项，并查询手机号是否重复，然后写入 `dx_customers`，返回 `{ success: true, data: {...} }`。
+3. 云函数再次校验必填项，然后 `POST` 写入 `dx_customers`。手机号重复不再靠「先查后插」，而是由表上的唯一索引拦截，云函数把数据库返回的 `23505` 错误码翻译成「该手机号已存在」——少一次请求，也没有并发窗口。
 4. 前端刷新列表并弹出成功提示；失败时把云函数返回的 `error` 原文 toast 出来（便于定位，不再笼统提示「操作失败」）。
 
 ## 前端模块
@@ -97,41 +99,60 @@ cloudbase.app.callFunction({
 
 `getDashboardOverview` 返回：`totalCustomers`、`totalInteractions`、`newCustomersThisMonth`、`dealClosedCustomers`、`conversionRate`。
 
+云函数读写数据库统一走 CloudBase 的 PostgreSQL HTTP 网关（PostgREST 风格）。每个函数目录下的 `pg.js` 是唯一的出口，负责拼 URL、带 `Authorization: Bearer`、从 `Content-Range` 取分页总数、把数据库错误码翻译成中文。之所以自己发 HTTP 请求，是因为 `@cloudbase/node-sdk` 没有关系型数据库客户端，函数里只能用 Node 原生 `fetch` 加一把环境级 API Key。
+
 ## 数据模块
+
+数据落在 PostgreSQL 的 `public` schema，结构定义在 `cloudbase/migrations/20261211013108_crm_postgres_schema.sql`，建表和改表都走 migration。云函数把表里的 snake_case 列映射成前端在用的 camelCase 字段，`id` 对外仍是字符串 `_id`，所以换数据库不需要动前端。
 
 ### `dx_customers`（客户）
 
-| 字段 | 类型 | 来源 | 说明 |
-| --- | --- | --- | --- |
-| `name` | string | 表单 | 必填 |
-| `phone` | string | 表单 | 必填，创建时全局查重 |
-| `email` `company` `position` `address` `notes` | string | 表单 | 可选，未填写入空字符串 |
-| `createTime` `updateTime` | Date | 云函数 | 列表排序与增长趋势都基于 `createTime` |
-| `lastFollowUpStatus` | string | 互动记录回写 | 客户当前跟进状态，看板的状态分布与成交率读这个字段 |
-| `lastInteractionTime` | Date | 互动记录回写 | 最近一次沟通时间 |
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | BIGINT 主键 | 自增；云函数返回成 `_id`（字符串） |
+| `name` | TEXT NOT NULL | 必填 |
+| `phone` | TEXT NOT NULL | 必填，唯一索引 `dx_customers_phone_key` 负责查重 |
+| `email` `company` `position` `address` `notes` | TEXT，默认空串 | 未填写入空字符串 |
+| `last_follow_up_status` | TEXT | 由互动记录回写，看板的状态分布与成交率读这个字段 |
+| `last_interaction_time` | TIMESTAMPTZ | 最近一次沟通时间 |
+| `created_at` `updated_at` | TIMESTAMPTZ，默认 `now()` | 对外是 `createTime` / `updateTime`，列表排序与增长趋势都基于 `created_at` |
 
 ### `dx_interactions`（互动记录）
 
-| 字段 | 类型 | 说明 |
+| 列 | 类型 | 说明 |
 | --- | --- | --- |
-| `customerId` | string | 关联客户；编辑时不可更换 |
-| `customerName` | string | 创建时从客户冗余一份，列表页不必再回查客户表 |
-| `type` | string | `电话` / `邮件` / `会议` / `其他` |
-| `content` | string | 必填，前端限制 1000 字 |
-| `followUpStatus` | string | `初步接触` / `需求确认` / `方案制定` / `合同谈判` / `成交` / `暂停跟进`，默认 `初步接触` |
-| `nextFollowUp` | Date \| null | 下次跟进日期 |
-| `createTime` `updateTime` | Date | 创建时间即沟通时间 |
+| `id` | BIGINT 主键 | 自增 |
+| `customer_id` | BIGINT NOT NULL | 外键指向 `dx_customers(id)`，`ON DELETE CASCADE`：删客户连带删掉互动记录，不再留孤儿数据 |
+| `type` | TEXT NOT NULL | `电话` / `邮件` / `会议` / `其他`，枚举值仍在云函数里校验 |
+| `content` | TEXT NOT NULL | 必填，前端限制 1000 字 |
+| `follow_up_status` | TEXT，默认 `初步接触` | `初步接触` / `需求确认` / `方案制定` / `合同谈判` / `成交` / `暂停跟进` |
+| `next_follow_up` | TIMESTAMPTZ | 下次跟进日期，可为空 |
+| `created_at` `updated_at` | TIMESTAMPTZ | 创建时间即沟通时间 |
 
-### 两个容易踩坑的设计现状
+互动记录不再冗余存一份客户名：`dx_v_interactions` 视图固定 join 客户表带出 `customer_name`，列表页一次查询就够，客户改名也不会留下旧名字。
 
-- **没有 `industry` 字段**。看板的「客户行业分布」是把 `company` 文本按关键字归类（含「科技/技术/软件」→ 科技行业，「金融/银行/投资」→ 金融行业，教育、医疗、制造同理），匹配不到就算「其他」。想按行业精确统计，需要给客户表加字段。
+### 统计口径放在视图里
+
+| 视图 | 供哪个 action | 口径 |
+| --- | --- | --- |
+| `dx_v_industry` | `getIndustryDistribution` | 仍按 `company` 文本做关键字归类 |
+| `dx_v_follow_up` | `getFollowUpStatusDistribution` | 状态为空时归入「未跟进」 |
+| `dx_v_interaction_type` | `getInteractionStats` | 类型为空时归入「其他」 |
+| `dx_v_customer_growth` | `getCustomerGrowthTrend` | 按东八区切月，空月由云函数补成持平，画累计曲线 |
+| `dx_v_dashboard` | `getDashboardOverview` | 总数、本月新增（东八区月初起算）、成交数 |
+| `dx_v_interactions` | `dx_interaction` 的查询类 action | 互动记录 + 客户名 |
+
+### 权限与仍存在的限制
+
+- **只有 `service_role` 能读写这两张表**。migration 末尾的 `GRANT` 只放行服务端 API Key 对应的角色，公钥（`anon`）和登录用户的 access token（`authenticated`）都查不到数据，所有访问必须经云函数。想让浏览器直连数据库，需要另外配行级安全策略（RLS）。
+- **没有 `industry` 字段**。看板的「客户行业分布」是把 `company` 文本按关键字归类（含「科技/技术/软件」→ 科技行业，「金融/银行/投资」→ 金融行业，教育、医疗、制造同理），匹配不到就算「其他」。想按行业精确统计，需要给客户表加字段并同步改视图。
 - **没有按用户隔离数据**。云函数以服务端身份读写，且不记录创建者，因此同一环境内所有登录账号看到的是同一批数据。当前定位是单管理员使用；若要多人分账号使用，需要在云函数里加归属过滤。
 
 ## 部署上线
 
 ### 准备环境
 
-1. 注册并创建一个云开发环境（文档型数据库），记录环境 ID。
+1. 注册并创建一个云开发环境，并为该环境开通 PostgreSQL（本项目的数据库能力是 PG 模式），记录环境 ID。
 2. 在项目根目录复制环境变量：
 
    ```bash
@@ -140,9 +161,13 @@ cloudbase.app.callFunction({
 
    填入 `VITE_CLOUDBASE_ENV_ID=你的环境ID`。`.env` 已被 `.gitignore` 忽略，不会被提交。
 
-3. 创建两个数据库集合：`dx_customers`、`dx_interactions`。集合权限保持严格即可——前端不直接访问数据库，全部经由云函数。
-4. 在控制台「身份验证 → 用户管理」新建用户名密码账号。注意：匿名登录态无法调用云函数，所以必须建真实账号。
-5. 在「登录授权 → Web 安全域名」添加访问域名。本地调试需要把 `localhost`（或你的 IP:端口）也加进去，否则登录会被拒。
+3. 建表：执行 `cloudbase/migrations/` 下的 SQL（CloudBase CLI `tcb db pg migration` 或 MCP 的 `applyMigration`）。这一步产出 `dx_customers`、`dx_interactions` 两张表和六个 `dx_v_*` 视图。
+
+4. 在控制台「环境 → API Key」创建一把服务端 API Key（映射到 `service_role`），然后给三个云函数各配置环境变量 `CB_PG_API_KEY` 指向它。这把 key 只存在于函数侧，前端拿不到；表上的 `GRANT` 也只放行 `service_role`。
+
+5. 在控制台「身份验证 → 用户管理」新建用户名密码账号。注意：匿名登录态无法调用云函数，所以必须建真实账号。
+
+6. 在「登录授权 → Web 安全域名」添加访问域名。本地调试需要把 `localhost`（或你的 IP:端口）也加进去，否则登录会被拒。
 
 ### 部署云函数与前端
 
@@ -171,7 +196,8 @@ npm run lint      # ESLint
 ├── index.html
 ├── vite.config.js          # base: './'，别名 @ → src
 ├── tailwind.config.js      # 设计令牌（颜色走 CSS 变量，支持深浅色）
-├── cloudbaserc.json        # 云函数与集合声明
+├── cloudbaserc.json        # 云函数声明
+├── cloudbase/migrations/   # PostgreSQL 建表 SQL（版本号 + 名称）
 ├── .env.example            # 环境变量模板（真实 .env 不入库）
 ├── src/
 │   ├── main.jsx            # 渲染入口
@@ -190,16 +216,18 @@ npm run lint      # ESLint
 │   ├── lib/utils.js        # cn() 类名合并
 │   └── utils/cloudbase.js  # 云端访问唯一出口
 └── cloudfunctions/
-    ├── dx_customer/
-    ├── dx_interaction/
-    ├── dx_analytics/
+    ├── dx_customer/         # index.js + pg.js（PostgreSQL 网关客户端）
+    ├── dx_interaction/      # index.js + pg.js
+    ├── dx_analytics/        # index.js + pg.js
     ├── createCollection/    # 模板遗留：建集合辅助函数，本项目未调用
     └── getEnvInfo/          # 模板遗留：读取环境信息，本项目未调用
 ```
 
+三个函数里的 `pg.js` 是同一份文件：云函数按目录独立打包，没有共享模块机制，所以宁可留三份相同的代码，也不引入构建步骤。改数据访问逻辑时记得三处一起改。
+
 ## 已知限制与后续方向
 
-- [ ] 删除客户时不清理其互动记录，会留下孤儿数据
+- [ ] 迁移到 PostgreSQL 后，原来的文档型集合 `dx_customers` / `dx_interactions` 仍保留在环境里作为回滚依据，确认 PG 路径稳定后可删除
 - [ ] 统计为每次实时聚合全表，客户量上万后应改为定时预计算
 - [ ] 无按用户的数据隔离与角色权限
 - [ ] `@cloudbase/js-sdk` 依赖写的是 `latest`，构建不可复现，建议锁版本

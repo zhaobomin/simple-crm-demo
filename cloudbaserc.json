@@ -32,13 +32,5 @@
       "memorySize": 256,
       "handler": "index.main"
     }
-  ],
-  "databases": [
-    {
-      "collectionName": "dx_customers"
-    },
-    {
-      "collectionName": "dx_interactions"
-    }
   ]
 }
